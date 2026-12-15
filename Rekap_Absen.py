@@ -220,6 +220,73 @@ def tambah_kolom_persen(df):
     return df
 
 
+MODE_LENGKAPI = "Lengkapi Keterangan Saja (SPPD/Cuti/Izin/Sakit)"
+
+
+def lengkapi_keterangan_gsheet(gsheet_url, nama_tab, df_rekap):
+    """
+    Hanya mengisi kolom SPPD, Cuti, Izin, Sakit pada tab yang SUDAH ada, untuk NIP yang cocok.
+    Semua data lain (nama manual, total masuk, dll) dan baris pegawai yang tidak ada di file upload TIDAK diubah.
+    Return: (jumlah_terisi, daftar NIP di upload yang tidak ada di tab)
+    """
+    gc = get_gsheet_client()
+    sh = gc.open_by_url(gsheet_url)
+    if nama_tab not in [w.title for w in sh.worksheets()]:
+        raise ValueError(f"Tab '{nama_tab}' belum ada di Google Sheets. Mode ini hanya untuk tab yang sudah ada.")
+    ws = sh.worksheet(nama_tab)
+    vals = ws.get_all_values()
+    if not vals:
+        raise ValueError(f"Tab '{nama_tab}' kosong.")
+
+    hdr = [str(h).strip() for h in vals[0]]
+    hdr_l = [h.lower() for h in hdr]
+    try:
+        i_nip = next(i for i, h in enumerate(hdr_l) if h in ("nip", "no induk"))
+    except StopIteration:
+        raise ValueError("Kolom 'NIP' tidak ditemukan pada header tab ini.")
+
+    # cari/siapkan kolom SPPD, Cuti, Izin, Sakit (ditambah di sebelah kanan jika belum ada)
+    kolom_idx = {}
+    n_kol = len(hdr)
+    for nm in KOLOM_KET:
+        cocok = [i for i, h in enumerate(hdr_l) if h in (nm.lower(), "ijin" if nm == "Izin" else nm.lower())]
+        if cocok:
+            kolom_idx[nm] = cocok[0]
+        else:
+            kolom_idx[nm] = n_kol
+            n_kol += 1
+    if ws.col_count < n_kol:
+        ws.resize(cols=n_kol)
+
+    peta = df_rekap.assign(_nip=df_rekap["NIP"].astype(str).str.strip()).drop_duplicates("_nip").set_index("_nip")
+    baris_data = vals[1:]
+    terisi, nip_di_tab = 0, set()
+    out = {nm: [] for nm in KOLOM_KET}
+    for row in baris_data:
+        nip = str(row[i_nip]).strip() if i_nip < len(row) else ""
+        nip_di_tab.add(nip)
+        cocok_baris = nip in peta.index
+        terisi += int(cocok_baris)
+        for nm in KOLOM_KET:
+            ci = kolom_idx[nm]
+            lama = row[ci] if ci < len(row) else ""
+            if cocok_baris:
+                out[nm].append([int(peta.at[nip, nm])])
+            else:
+                out[nm].append([_ke_int(lama) if str(lama).strip() != "" else ""])
+    tidak_ada = [n for n in peta.index if n not in nip_di_tab]
+
+    for nm in KOLOM_KET:
+        ci = kolom_idx[nm] + 1
+        kol = gspread.utils.rowcol_to_a1(1, ci)[:-1]
+        ws.update(range_name=f"{kol}1", values=[[nm]], value_input_option="USER_ENTERED")
+        if baris_data:
+            ws.update(range_name=f"{kol}2:{kol}{len(baris_data) + 1}", values=out[nm], value_input_option="USER_ENTERED")
+            ws.format(f"{kol}2:{kol}{len(baris_data) + 1}", {"numberFormat": {"type": "NUMBER", "pattern": "0"}})
+        ws.format(f"{kol}1", {"textFormat": {"bold": True}, "horizontalAlignment": "CENTER"})
+    return terisi, tidak_ada
+
+
 def simpan_ke_gsheet(gsheet_url, nama_tab, df_rekap, mode_simpan="Timpa Semua (Gelondongan)"):
     """Menyimpan data ke Google Sheets: bisa timpa seluruh tab atau tambah/update per pegawai"""
     gc = get_gsheet_client()
@@ -679,12 +746,6 @@ tab1, tab2 = st.tabs([
 with tab1:
     st.subheader("Olah & Gabung Data Mentah Mesin Absen (.xls / .xlsx)")
     st.caption("Mendukung penggabungan otomatis dari beberapa file sekaligus maupun beberapa tab (seperti tab Organik & PKWT).")
-    st.info(
-        "ℹ️ **Aturan hitung:** Total Masuk dibatasi maksimal sama dengan Hari Efektif Kerja (maks 100%) — "
-        "kelebihan akibat SPPD di Sabtu/Minggu/tanggal merah tidak dihitung. "
-        "Cuti, Izin & Sakit **tidak ditambahkan** ke Total Masuk (sudah tercatat otomatis dari web absen), "
-        "hanya dihitung jumlah harinya sebagai keterangan."
-    )
 
     col_up, col_hk = st.columns([3, 1])
     with col_up:
@@ -734,15 +795,15 @@ with tab1:
                 # 1. Pilih mode simpan terlebih dahulu (Gelondongan vs Sisipan Per-Nama)
                 mode_simpan_gsheet = st.radio(
                     "Mode Simpan ke Google Sheets:",
-                    ["Timpa Semua (Gelondongan)", "Tambah / Update Per Nama (Sisipan)"],
+                    ["Timpa Semua (Gelondongan)", "Tambah / Update Per Nama (Sisipan)", MODE_LENGKAPI],
                     index=0,
                     horizontal=True,
-                    help="Pilih 'Tambah / Update Per Nama' untuk menyisipkan data pegawai susulan ke tab bulan yang sudah ada tanpa salah ketik nama tab."
+                    help="Sisipan: tambah/update pegawai di tab yang ada. Lengkapi Keterangan: hanya isi kolom SPPD/Cuti/Izin/Sakit pada tab lama; data lain & nama yang ditambah manual tidak disentuh."
                 )
 
                 col_per, col_fil = st.columns([1, 2])
                 with col_per:
-                    if mode_simpan_gsheet == "Tambah / Update Per Nama (Sisipan)":
+                    if mode_simpan_gsheet != "Timpa Semua (Gelondongan)":
                         daftar_tab_db = ambil_daftar_tab_gsheet(gsheet_url)
                         if daftar_tab_db:
                             default_idx = (
@@ -814,7 +875,17 @@ with tab1:
                         if not gsheet_url.strip():
                             st.error("Tempelkan Link Google Sheets Master di panel sebelah kiri terlebih dahulu.")
                         else:
-                            with st.spinner(f"Menyimpan data ke tab '{nama_tab_tujuan}' di Google Sheets..."):
+                            if mode_simpan_gsheet == MODE_LENGKAPI:
+                                with st.spinner(f"Melengkapi keterangan di tab '{nama_tab_tujuan}'..."):
+                                    terisi, tdk_ada = lengkapi_keterangan_gsheet(
+                                        gsheet_url.strip(), nama_tab_tujuan.strip(), df_tampil
+                                    )
+                                    st.cache_data.clear()
+                                    st.success(f"SPPD/Cuti/Izin/Sakit terisi untuk **{terisi} pegawai** di tab **{nama_tab_tujuan}**. Data lain tidak diubah.")
+                                    if tdk_ada:
+                                        st.info(f"{len(tdk_ada)} NIP di file upload tidak ada di tab ini dan dilewati: {', '.join(tdk_ada[:15])}{' ...' if len(tdk_ada) > 15 else ''}")
+                            else:
+                              with st.spinner(f"Menyimpan data ke tab '{nama_tab_tujuan}' di Google Sheets..."):
                                 judul_gsheet, total_baris = simpan_ke_gsheet(
                                     gsheet_url.strip(),
                                     nama_tab_tujuan.strip(),

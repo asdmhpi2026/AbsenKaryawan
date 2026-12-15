@@ -402,11 +402,36 @@ def proses_data_mentah(df_raw, efektif_kerja=22, filter_periode=None):
     lupa_tunggal = df["sm_ok"] & (~df["sk_ok"]) & (tgl_count == 1)
 
     df["Hitung_Hadir"] = (first_lengkap | lupa_tunggal).astype(int)
-    df["Tidak_Pulang"] = ((df["Hitung_Hadir"] == 1) & (~df["sk_ok"])).astype(int)
 
+    # --- Aturan khusus berdasarkan Keterangan (berlaku per tanggal per pegawai) ---
+    if "Keterangan" in df.columns:
+        ket_all = df["Keterangan"].astype(str).str.lower()
+    else:
+        ket_all = pd.Series("", index=df.index)
+
+    def _flag_tanggal(mask):
+        return mask.groupby([df["NIP"], df["Tgl"]]).transform("max").astype(bool)
+
+    tugas_full = _flag_tanggal(ket_all.str.contains("tugas keluar full day", na=False))
+    tugas_pagi = _flag_tanggal(ket_all.str.contains("tugas keluar pada pagi", na=False))
+    izin_pulang_cepat = _flag_tanggal(ket_all.str.contains("izin pulang cepat", na=False))
+    izin_datang_telat = _flag_tanggal(ket_all.str.contains("izin datang telat", na=False))
+
+    # Tugas keluar Full Day / Pagi hari: selalu dihitung 1 hari walau tidak ada scan sama sekali
+    tugas_hari = tugas_full | tugas_pagi
+    belum_hitung = df.groupby(["NIP", "Tgl"])["Hitung_Hadir"].transform("sum") == 0
+    baris_pertama = ~df.duplicated(subset=["NIP", "Tgl"])
+    df.loc[tugas_hari & belum_hitung & baris_pertama, "Hitung_Hadir"] = 1
+
+    # Tidak absen pulang tidak dihitung jika: tugas full day/pagi hari atau izin pulang cepat
+    abaikan_pulang = tugas_hari | izin_pulang_cepat
+    df["Tidak_Pulang"] = ((df["Hitung_Hadir"] == 1) & (~df["sk_ok"]) & (~abaikan_pulang)).astype(int)
+
+    # Keterlambatan diabaikan jika: tugas full day/pagi hari atau izin datang telat
+    abaikan_telat = tugas_hari | izin_datang_telat
     if "Keterlambatan (Menit)" in df.columns:
         telat_num = pd.to_numeric(df["Keterlambatan (Menit)"], errors="coerce").fillna(0)
-        df["Telat_Valid"] = telat_num.where(df["Hitung_Hadir"] == 1, 0)
+        df["Telat_Valid"] = telat_num.where((df["Hitung_Hadir"] == 1) & (~abaikan_telat), 0)
     else:
         df["Telat_Valid"] = 0
 

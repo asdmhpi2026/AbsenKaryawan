@@ -5,6 +5,7 @@ import pandas as pd
 import streamlit as st
 import openpyxl
 from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+from openpyxl.utils import get_column_letter
 import gspread
 from google.oauth2.service_account import Credentials
 
@@ -28,6 +29,17 @@ BULAN_MAP_STR = {
     "jun": 6, "jul": 7, "agu": 8, "agust": 8, "aug": 8,
     "sep": 9, "sept": 9, "okt": 10, "oct": 10, "nov": 11, "des": 12, "dec": 12
 }
+
+# Header kolom Google Sheets (A..M). Kolom H & I tetap di posisi lama agar tab lama tetap kompatibel;
+# kolom keterangan (SPPD, Cuti, Izin, Sakit) ditambahkan di J..M.
+HEADER_GSHEET = [
+    "No", "NIP", "Nama", "Total Masuk", "Efeketif Kerja",
+    "Terlambat (Menit)", "Total Tidak Absen Pulang",
+    "Presentase Kehadiran", "Presentase Jam Kerja",
+    "SPPD", "Cuti", "Izin", "Sakit",
+]
+KOLOM_KET = ["SPPD", "Cuti", "Izin", "Sakit"]
+MENIT_PER_HARI = 480.0
 
 
 # ==============================================================================
@@ -61,92 +73,203 @@ def ambil_daftar_tab_gsheet(gsheet_url):
         return []
 
 
+# ==============================================================================
+# HELPER ANGKA, PERSENTASE & PEMBACAAN TAB GOOGLE SHEETS
+# ==============================================================================
+def _ke_int(val):
+    s = str(val).strip()
+    if not s or s == "-":
+        return 0
+    if "%" in s:
+        try:
+            return int(round(float(s.replace("%", "").replace(",", ".").strip()) / 100.0))
+        except ValueError:
+            return 0
+    try:
+        return int(round(float(s.replace(",", "."))))
+    except ValueError:
+        return 0
+
+
+def hitung_persen(masuk, efektif, telat):
+    """Mengembalikan (presentase kehadiran, presentase jam kerja) dalam pecahan 0..1 (maks 100%)."""
+    pct_hadir = min(masuk / efektif, 1.0) if efektif > 0 else 0.0
+    total_menit = efektif * MENIT_PER_HARI
+    pct_jam = max(0.0, (total_menit - telat) / total_menit) if total_menit > 0 else 0.0
+    return pct_hadir, pct_jam
+
+
+def ekstrak_periode_sort(nama_tab):
+    nama_lower = nama_tab.lower()
+    bulan_ditemukan = ""
+    angka_bulan = 0
+    for k, no_b in BULAN_MAP_STR.items():
+        if k in nama_lower:
+            bulan_ditemukan = BULAN_ID[no_b]
+            angka_bulan = no_b
+            break
+
+    match_tahun = re.search(r"(\d{2,4})\b", nama_tab)
+    tahun_ditemukan = ""
+    angka_tahun = 0
+    if match_tahun:
+        thn = match_tahun.group(1)
+        if len(thn) == 2:
+            tahun_ditemukan = f"20{thn}"
+            angka_tahun = int(f"20{thn}")
+        elif len(thn) == 4:
+            tahun_ditemukan = thn
+            angka_tahun = int(thn)
+
+    tampilan_bulan = f"{bulan_ditemukan} {tahun_ditemukan}".strip() if bulan_ditemukan else nama_tab
+    return tampilan_bulan, angka_tahun, angka_bulan
+
+
+KOLOM_DB = [
+    "NIP", "Nama", "Total Masuk", "Efektif Hari Kerja", "Terlambat (Menit)",
+    "Total Tidak Absen Pulang", "SPPD", "Cuti", "Izin", "Sakit",
+]
+
+
+def tab_ke_df(values):
+    """
+    Membaca isi 1 tab Google Sheets menjadi DataFrame standar (KOLOM_DB).
+    - Tab format baru/menengah dibaca berdasarkan NAMA header (tidak bergantung posisi kolom).
+    - Tab format lama tanpa header yang dikenali dibaca berdasarkan posisi kolom.
+    - Total Masuk otomatis dibatasi maksimal sama dengan Efektif Hari Kerja (maks 100%).
+    """
+    if len(values) < 2:
+        return pd.DataFrame(columns=KOLOM_DB)
+
+    hdr = [str(h).strip().lower() for h in values[0]]
+
+    def cari(match):
+        for i, h in enumerate(hdr):
+            if match(h):
+                return i
+        return None
+
+    idx = {
+        "NIP": cari(lambda h: h in ("nip", "no induk")),
+        "Nama": cari(lambda h: h == "nama"),
+        "Total Masuk": cari(lambda h: h.startswith("total masuk") or h == "hadir"),
+        "Efektif Hari Kerja": cari(lambda h: "efeketif" in h or "efektif" in h or h == "total hari"),
+        "Terlambat (Menit)": cari(lambda h: "terlambat" in h),
+        "Total Tidak Absen Pulang": cari(lambda h: "tidak absen pulang" in h),
+        "SPPD": cari(lambda h: h == "sppd"),
+        "Cuti": cari(lambda h: h == "cuti"),
+        "Izin": cari(lambda h: h in ("izin", "ijin")),
+        "Sakit": cari(lambda h: h == "sakit"),
+    }
+    by_name = all(idx[k] is not None for k in ("NIP", "Nama", "Total Masuk", "Efektif Hari Kerja"))
+
+    def ambil(row, i):
+        return row[i] if i is not None and i < len(row) else "0"
+
+    records = []
+    for row in values[1:]:
+        if len(row) < 4:
+            continue
+        if by_name:
+            nip, nama = str(ambil(row, idx["NIP"])).strip(), str(ambil(row, idx["Nama"])).strip()
+            rec = {k: _ke_int(ambil(row, idx[k])) for k in KOLOM_DB[2:]}
+        else:  # format lama berbasis posisi kolom
+            col0, col1 = str(row[0]).strip(), str(row[1]).strip()
+            if col0.isdigit() and len(row) >= 6:
+                nip, nama = col1, str(row[2]).strip()
+                rec = {
+                    "Total Masuk": _ke_int(row[3]), "Efektif Hari Kerja": _ke_int(row[4]),
+                    "Terlambat (Menit)": _ke_int(row[5]) if len(row) > 5 else 0,
+                    "Total Tidak Absen Pulang": _ke_int(row[6]) if len(row) > 6 else 0,
+                }
+            else:
+                nip, nama = col0, col1
+                rec = {"Total Masuk": _ke_int(row[2]), "Efektif Hari Kerja": _ke_int(row[3]),
+                       "Terlambat (Menit)": 0, "Total Tidak Absen Pulang": 0}
+            for k in KOLOM_KET:
+                rec[k] = 0
+        if not nip or nip.lower() in ("nip", "no induk"):
+            continue
+        if rec["Efektif Hari Kerja"] > 0:  # batas maksimal 100%
+            rec["Total Masuk"] = min(rec["Total Masuk"], rec["Efektif Hari Kerja"])
+        records.append({"NIP": nip, "Nama": nama, **rec})
+
+    return pd.DataFrame(records, columns=KOLOM_DB)
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def muat_database(gsheet_url):
+    """Membaca SELURUH tab di Google Sheets Master sekali saja (di-cache) -> daftar periode + datanya."""
+    gc = get_gsheet_client()
+    sh = gc.open_by_url(gsheet_url.strip())
+    hasil = []
+    for ws in sh.worksheets():
+        df = tab_ke_df(ws.get_all_values())
+        label, thn, bln = ekstrak_periode_sort(ws.title)
+        hasil.append({"tab": ws.title, "label": label, "tahun": thn, "bulan": bln, "df": df})
+    hasil.sort(key=lambda x: (x["tahun"], x["bulan"]))
+    return hasil
+
+
+def tambah_kolom_persen(df):
+    df = df.copy()
+    pers = [hitung_persen(m, e, t) for m, e, t in
+            zip(df["Total Masuk"], df["Efektif Hari Kerja"], df["Terlambat (Menit)"])]
+    df["Presentase Kehadiran"] = [p[0] for p in pers]
+    df["Presentase Jam Kerja"] = [p[1] for p in pers]
+    return df
+
+
 def simpan_ke_gsheet(gsheet_url, nama_tab, df_rekap, mode_simpan="Timpa Semua (Gelondongan)"):
     """Menyimpan data ke Google Sheets: bisa timpa seluruh tab atau tambah/update per pegawai"""
     gc = get_gsheet_client()
     sh = gc.open_by_url(gsheet_url)
 
-    header = [
-        "No", "NIP", "Nama", "Total Masuk", "Efeketif Kerja",
-        "Terlambat (Menit)", "Total Tidak Absen Pulang",
-        "Presentase Kehadiran", "Presentase Jam Kerja"
+    kolom_simpan = [
+        "NIP", "Nama", "Total Masuk", "Efektif Hari Kerja", "Terlambat (Menit)",
+        "Total Tidak Absen Pulang", *KOLOM_KET,
     ]
+    df_baru = df_rekap.rename(columns={"Efeketif Kerja": "Efektif Hari Kerja"})[kolom_simpan].copy()
+    df_baru["NIP"] = df_baru["NIP"].astype(str).str.strip()
 
     existing_titles = [ws.title for ws in sh.worksheets()]
     if nama_tab in existing_titles:
         ws = sh.worksheet(nama_tab)
+        df_final = df_baru
         if mode_simpan == "Tambah / Update Per Nama (Sisipan)":
-            existing_vals = ws.get_all_values()
-            if len(existing_vals) > 1:
-                old_hdr = existing_vals[0]
-                df_old = pd.DataFrame(existing_vals[1:], columns=old_hdr)
-                # Pastikan kolom standar tersedia meski dari tab format lama (6 atau 8 kolom)
-                for col_name, default_val in [
-                    ("Terlambat (Menit)", 0),
-                    ("Total Tidak Absen Pulang", 0),
-                    ("Presentase Kehadiran", 0.0),
-                    ("Presentase Jam Kerja", 1.0),
-                ]:
-                    if col_name not in df_old.columns:
-                        if col_name == "Presentase Kehadiran" and "Presentase" in df_old.columns:
-                            df_old[col_name] = df_old["Presentase"]
-                        else:
-                            df_old[col_name] = default_val
-
-                # Bersihkan jika ada nilai terformat % pada kolom angka bulat
-                for num_col in ["Total Masuk", "Efeketif Kerja", "Terlambat (Menit)", "Total Tidak Absen Pulang"]:
-                    def _clean_int(v):
-                        s = str(v).strip()
-                        if "%" in s:
-                            return int(round(float(s.replace("%", "").strip()) / 100.0))
-                        return int(round(float(s))) if s else 0
-                    df_old[num_col] = df_old[num_col].apply(_clean_int)
-
+            df_old = tab_ke_df(ws.get_all_values())
+            if not df_old.empty:
                 df_old["NIP"] = df_old["NIP"].astype(str).str.strip()
-                new_nips = set(df_rekap["NIP"].astype(str).str.strip())
-                df_old_keep = df_old[~df_old["NIP"].isin(new_nips)][header[1:]]
-                df_new_part = df_rekap[header[1:]].copy()
-                df_gabung_gs = pd.concat([df_old_keep, df_new_part], ignore_index=True)
-            else:
-                df_gabung_gs = df_rekap[header[1:]].copy()
-        else:
-            df_gabung_gs = df_rekap[header[1:]].copy()
+                df_old_keep = df_old[~df_old["NIP"].isin(set(df_baru["NIP"]))][kolom_simpan]
+                df_final = pd.concat([df_old_keep, df_baru], ignore_index=True)
         ws.clear()
     else:
-        ws = sh.add_worksheet(title=nama_tab, rows=str(len(df_rekap) + 20), cols="10")
-        df_gabung_gs = df_rekap[header[1:]].copy()
+        ws = sh.add_worksheet(title=nama_tab, rows=str(len(df_baru) + 20), cols=str(len(HEADER_GSHEET) + 1))
+        df_final = df_baru
 
-    rows_to_write = [header]
-    for idx, r in df_gabung_gs.reset_index(drop=True).iterrows():
-        def _clean_pct(val):
-            s = str(val).replace("%", "").strip()
-            v = float(s) if s else 0.0
-            return round(v if v <= 1.0 else v / 100.0, 6)
-
+    rows_to_write = [HEADER_GSHEET]
+    for idx, r in df_final.reset_index(drop=True).iterrows():
+        masuk, efektif, telat = int(r["Total Masuk"]), int(r["Efektif Hari Kerja"]), int(r["Terlambat (Menit)"])
+        if efektif > 0:
+            masuk = min(masuk, efektif)
+        pct_hadir, pct_jam = hitung_persen(masuk, efektif, telat)
         rows_to_write.append([
-            int(idx + 1),
-            str(r["NIP"]).strip(),
-            str(r["Nama"]).strip(),
-            int(float(r["Total Masuk"])),
-            int(float(r["Efeketif Kerja"])),
-            int(round(float(r["Terlambat (Menit)"]))),
-            int(round(float(r.get("Total Tidak Absen Pulang", 0)))),
-            _clean_pct(r["Presentase Kehadiran"]),
-            _clean_pct(r["Presentase Jam Kerja"]),
+            int(idx + 1), str(r["NIP"]).strip(), str(r["Nama"]).strip(),
+            masuk, efektif, telat, int(r["Total Tidak Absen Pulang"]),
+            round(pct_hadir, 6), round(pct_jam, 6),
+            int(r["SPPD"]), int(r["Cuti"]), int(r["Izin"]), int(r["Sakit"]),
         ])
+
+    if ws.row_count < len(rows_to_write) + 5 or ws.col_count < len(HEADER_GSHEET):
+        ws.resize(rows=max(ws.row_count, len(rows_to_write) + 5), cols=max(ws.col_count, len(HEADER_GSHEET)))
 
     ws.update(range_name="A1", values=rows_to_write, value_input_option="USER_ENTERED")
 
-    ws.format("D2:G" + str(len(rows_to_write)), {
-        "numberFormat": {"type": "NUMBER", "pattern": "0"}
-    })
-    ws.format("H2:I" + str(len(rows_to_write)), {
-        "numberFormat": {"type": "PERCENT", "pattern": "0.00%"}
-    })
-    ws.format("A1:I1", {
-        "textFormat": {"bold": True},
-        "horizontalAlignment": "CENTER"
-    })
+    akhir = len(rows_to_write)
+    ws.format(f"D2:G{akhir}", {"numberFormat": {"type": "NUMBER", "pattern": "0"}})
+    ws.format(f"H2:I{akhir}", {"numberFormat": {"type": "PERCENT", "pattern": "0.00%"}})
+    ws.format(f"J2:M{akhir}", {"numberFormat": {"type": "NUMBER", "pattern": "0"}})
+    ws.format("A1:M1", {"textFormat": {"bold": True}, "horizontalAlignment": "CENTER"})
     return sh.title, len(rows_to_write) - 1
 
 
@@ -166,8 +289,11 @@ def deteksi_periode_otomatis(df_gabungan, fallback_name=""):
 def proses_data_mentah(df_raw, efektif_kerja=22, filter_periode=None):
     """
     Mengolah gabungan log mentah absensi menjadi rekap per NIP:
-    - Menghitung Total Masuk, Terlambat (Menit), Total Tidak Absen Pulang,
-      Presentase Kehadiran, dan Presentase Jam Kerja: ((HK*480) - Telat) / (HK*480).
+    - Total Masuk dihitung per tanggal unik (SPPD di Sabtu/Minggu/tanggal merah ikut terhitung),
+      TETAPI dibatasi maksimal = Hari Efektif Kerja (maks 100%).
+    - Cuti / Izin / Sakit TIDAK ditambahkan ke Total Masuk (sudah tercatat otomatis di mesin/web absen).
+      Ketiganya (beserta SPPD) hanya dihitung jumlah harinya sebagai keterangan.
+    - Presentase Jam Kerja: ((HK*480) - Telat) / (HK*480).
     """
     df = df_raw.copy()
     df.columns = [str(c).strip() for c in df.columns]
@@ -217,6 +343,19 @@ def proses_data_mentah(df_raw, efektif_kerja=22, filter_periode=None):
     else:
         df["Telat_Valid"] = 0
 
+    # --- Klasifikasi keterangan (jumlah hari unik per NIP) ---
+    if "Keterangan" in df.columns:
+        ket = df["Keterangan"].astype(str).str.lower()
+    else:
+        ket = pd.Series("", index=df.index)
+    flags = {
+        "SPPD": ket.str.contains("sppd", na=False),
+        "Cuti": ket.str.contains("cuti", na=False),
+        "Sakit": ket.str.contains("sakit", na=False),
+        # Izin = izin tidak masuk/izin lainnya; izin datang telat & pulang cepat bukan hari absen
+        "Izin": ket.str.contains("izin|ijin", na=False) & ~ket.str.contains("sakit|telat|pulang cepat", na=False),
+    }
+
     rekap = (
         df.groupby("NIP", as_index=False, sort=False)
         .agg(
@@ -226,29 +365,43 @@ def proses_data_mentah(df_raw, efektif_kerja=22, filter_periode=None):
             Tidak_Pulang=("Tidak_Pulang", "sum"),
         )
         .rename(columns={
-            "Total_Masuk": "Total Masuk",
+            "Total_Masuk": "Masuk Mentah",
             "Telat_Menit": "Terlambat (Menit)",
             "Tidak_Pulang": "Total Tidak Absen Pulang",
         })
     )
+    for nama_kol, flag in flags.items():
+        hari = df[flag].drop_duplicates(subset=["NIP", "Tgl"]).groupby("NIP").size()
+        rekap[nama_kol] = rekap["NIP"].map(hari).fillna(0).astype(int)
+
     rekap.insert(0, "No", range(1, len(rekap) + 1))
-    rekap["Efeketif Kerja"] = int(efektif_kerja)
+    efektif_kerja = int(efektif_kerja)
+    rekap["Efeketif Kerja"] = efektif_kerja
+    rekap["Masuk Mentah"] = rekap["Masuk Mentah"].astype(int)
+    # Batas maksimal 100%: kelebihan (mis. SPPD di Sabtu/Minggu/tanggal merah) tidak dihitung
+    rekap["Total Masuk"] = rekap["Masuk Mentah"].clip(upper=efektif_kerja)
+    rekap["Kelebihan Dipangkas"] = rekap["Masuk Mentah"] - rekap["Total Masuk"]
     rekap["Terlambat (Menit)"] = rekap["Terlambat (Menit)"].round(0).astype(int)
     rekap["Total Tidak Absen Pulang"] = rekap["Total Tidak Absen Pulang"].astype(int)
 
-    total_menit_bulan = float(efektif_kerja) * 480.0
-    rekap["Presentase Kehadiran"] = (
-        rekap["Total Masuk"] / float(efektif_kerja) if efektif_kerja > 0 else 0.0
-    )
-    rekap["Presentase Jam Kerja"] = (
-        ((total_menit_bulan - rekap["Terlambat (Menit)"]) / total_menit_bulan).clip(lower=0.0)
-        if total_menit_bulan > 0 else 0.0
-    )
+    pers = [hitung_persen(m, efektif_kerja, t) for m, t in zip(rekap["Total Masuk"], rekap["Terlambat (Menit)"])]
+    rekap["Presentase Kehadiran"] = [p[0] for p in pers]
+    rekap["Presentase Jam Kerja"] = [p[1] for p in pers]
     return rekap
 
 
+# ==============================================================================
+# EXPORT EXCEL
+# ==============================================================================
+WARNA_NAVY = "1F3864"
+WARNA_BAND = "EEF3FA"
+WARNA_TOTAL = "D9E2F3"
+_gris = Side(style="thin", color="BFBFBF")
+BORDER_TIPIS = Border(left=_gris, right=_gris, top=_gris, bottom=_gris)
+
+
 def export_format_sheet1(df_rekap):
-    """Mengekspor hasil rekap ke Excel lengkap dengan rumus Presentase Jam Kerja"""
+    """Ekspor hasil rekap bulan berjalan ke Excel (format sama dengan tab Google Sheets) + rumus persentase"""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Sheet1"
@@ -257,40 +410,32 @@ def export_format_sheet1(df_rekap):
     align_center = Alignment(horizontal="center", vertical="center")
     align_left = Alignment(horizontal="left", vertical="center")
 
-    headers = [
-        "No", "NIP", "Nama", "Total Masuk", "Efeketif Kerja",
-        "Terlambat (Menit)", "Total Tidak Absen Pulang",
-        "Presentase Kehadiran", "Presentase Jam Kerja"
-    ]
-    for col_idx, h in enumerate(headers, 1):
+    for col_idx, h in enumerate(HEADER_GSHEET, 1):
         cell = ws.cell(row=1, column=col_idx, value=h)
         cell.font = font_default
         cell.alignment = align_center
 
     for r_idx, row in df_rekap.reset_index(drop=True).iterrows():
-        excel_row = r_idx + 2
+        er = r_idx + 2
         vals = [
-            int(r_idx + 1),
-            str(row["NIP"]),
-            str(row["Nama"]),
-            int(row["Total Masuk"]),
-            int(row["Efeketif Kerja"]),
-            int(row["Terlambat (Menit)"]),
-            int(row["Total Tidak Absen Pulang"]),
-            f"=D{excel_row}/E{excel_row}",
-            f"=((E{excel_row}*480)-F{excel_row})/(E{excel_row}*480)",
+            int(r_idx + 1), str(row["NIP"]), str(row["Nama"]),
+            int(row["Total Masuk"]), int(row["Efeketif Kerja"]),
+            int(row["Terlambat (Menit)"]), int(row["Total Tidak Absen Pulang"]),
+            f"=D{er}/E{er}",
+            f"=((E{er}*480)-F{er})/(E{er}*480)",
+            int(row["SPPD"]), int(row["Cuti"]), int(row["Izin"]), int(row["Sakit"]),
         ]
         for c_idx, val in enumerate(vals, 1):
-            cell = ws.cell(row=excel_row, column=c_idx, value=val)
+            cell = ws.cell(row=er, column=c_idx, value=val)
             cell.font = font_default
             if c_idx == 3:
                 cell.alignment = align_left
             elif c_idx in (8, 9):
                 cell.number_format = "0.00%"
 
-    lebar_kolom = {1: 6, 2: 16, 3: 36, 4: 14, 5: 15, 6: 18, 7: 24, 8: 21, 9: 22}
-    for col_idx, width in lebar_kolom.items():
-        ws.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = width
+    lebar = {1: 6, 2: 16, 3: 36, 4: 14, 5: 15, 6: 18, 7: 24, 8: 21, 9: 22, 10: 9, 11: 9, 12: 9, 13: 9}
+    for col_idx, width in lebar.items():
+        ws.column_dimensions[get_column_letter(col_idx)].width = width
 
     output = io.BytesIO()
     wb.save(output)
@@ -298,118 +443,201 @@ def export_format_sheet1(df_rekap):
     return output
 
 
-# ==============================================================================
-# PENCARIAN RIWAYAT DARI GOOGLE SHEETS ONLINE
-# ==============================================================================
-def ekstrak_periode_sort(nama_tab):
-    nama_lower = nama_tab.lower()
-    bulan_ditemukan = ""
-    angka_bulan = 0
-    for k, no_b in BULAN_MAP_STR.items():
-        if k in nama_lower:
-            bulan_ditemukan = BULAN_ID[no_b]
-            angka_bulan = no_b
-            break
+def _tulis_sheet_rekap(ws, df, judul, subjudul, dengan_bulan, dengan_total):
+    """Menulis 1 tabel rekap berformat profesional ke worksheet."""
+    kolom = [("NO", 6, None), ("NIP", 17, "NIP"), ("Nama", 36, "Nama")]
+    if dengan_bulan:
+        kolom.append(("Bulan", 18, "Bulan"))
+    kolom += [
+        ("Total Masuk", 12, "Total Masuk"),
+        ("Efektif Hari Kerja", 13, "Efektif Hari Kerja"),
+        ("Terlambat (Menit)", 13, "Terlambat (Menit)"),
+        ("Tidak Absen Pulang", 13, "Total Tidak Absen Pulang"),
+        ("SPPD", 9, "SPPD"),
+        ("Cuti", 9, "Cuti"),
+        ("Izin", 9, "Izin"),
+        ("Sakit", 9, "Sakit"),
+        ("Presentase Kehadiran", 15, None),
+        ("Presentase Jam Kerja", 15, None),
+    ]
+    nama_kol = [k[0] for k in kolom]
+    L = {n: get_column_letter(i + 1) for i, n in enumerate(nama_kol)}
+    n_kol = len(kolom)
+    last = get_column_letter(n_kol)
 
-    match_tahun = re.search(r"(\d{2,4})\b", nama_tab)
-    tahun_ditemukan = ""
-    angka_tahun = 0
-    if match_tahun:
-        thn = match_tahun.group(1)
-        if len(thn) == 2:
-            tahun_ditemukan = f"20{thn}"
-            angka_tahun = int(f"20{thn}")
-        elif len(thn) == 4:
-            tahun_ditemukan = thn
-            angka_tahun = int(thn)
+    ws.sheet_view.showGridLines = False
+    ws.merge_cells(f"A1:{last}1")
+    ws["A1"] = judul
+    ws["A1"].font = Font(name="Calibri", size=16, bold=True, color=WARNA_NAVY)
+    ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 28
+    ws.merge_cells(f"A2:{last}2")
+    ws["A2"] = subjudul
+    ws["A2"].font = Font(name="Calibri", size=11, italic=True, color="595959")
+    ws["A2"].alignment = Alignment(horizontal="center", vertical="center")
 
-    tampilan_bulan = f"{bulan_ditemukan} {tahun_ditemukan}".strip() if bulan_ditemukan else nama_tab
-    return tampilan_bulan, angka_tahun, angka_bulan
+    hdr_row = 4
+    fill_hdr = PatternFill(start_color=WARNA_NAVY, end_color=WARNA_NAVY, fill_type="solid")
+    for i, (nm, lebar, _) in enumerate(kolom, 1):
+        c = ws.cell(row=hdr_row, column=i, value=nm)
+        c.font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+        c.fill = fill_hdr
+        c.border = BORDER_TIPIS
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        ws.column_dimensions[get_column_letter(i)].width = lebar
+    ws.row_dimensions[hdr_row].height = 34
+
+    fill_band = PatternFill(start_color=WARNA_BAND, end_color=WARNA_BAND, fill_type="solid")
+    font_body = Font(name="Calibri", size=11)
+    df = df.reset_index(drop=True)
+    for r_idx, row in df.iterrows():
+        r = hdr_row + 1 + r_idx
+        for i, (nm, _, sumber) in enumerate(kolom, 1):
+            if nm == "NO":
+                val = r_idx + 1
+            elif nm == "Presentase Kehadiran":
+                val = f"=IF({L['Efektif Hari Kerja']}{r}=0,0,MIN({L['Total Masuk']}{r}/{L['Efektif Hari Kerja']}{r},1))"
+            elif nm == "Presentase Jam Kerja":
+                e, t = f"{L['Efektif Hari Kerja']}{r}", f"{L['Terlambat (Menit)']}{r}"
+                val = f"=IF({e}=0,0,MAX(0,(({e}*480)-{t})/({e}*480)))"
+            elif sumber in ("NIP", "Nama", "Bulan"):
+                val = str(row[sumber])
+            else:
+                val = int(row[sumber])
+            c = ws.cell(row=r, column=i, value=val)
+            c.font = font_body
+            c.border = BORDER_TIPIS
+            if r_idx % 2 == 1:
+                c.fill = fill_band
+            if nm == "Nama":
+                c.alignment = Alignment(horizontal="left", vertical="center")
+            elif nm in ("Presentase Kehadiran", "Presentase Jam Kerja"):
+                c.alignment = Alignment(horizontal="right", vertical="center")
+                c.number_format = "0.00%"
+            else:
+                c.alignment = Alignment(horizontal="center", vertical="center")
+                if nm not in ("NO", "NIP", "Bulan"):
+                    c.number_format = "#,##0"
+
+    akhir_data = hdr_row + len(df)
+    if len(df) > 0:
+        ws.auto_filter.ref = f"A{hdr_row}:{last}{akhir_data}"
+    ws.freeze_panes = ws.cell(row=hdr_row + 1, column=4)
+
+    if dengan_total and len(df) > 0:
+        tr = akhir_data + 1
+        fill_t = PatternFill(start_color=WARNA_TOTAL, end_color=WARNA_TOTAL, fill_type="solid")
+        akhir_label = "Bulan" if dengan_bulan else "Nama"
+        ws.merge_cells(f"A{tr}:{L[akhir_label]}{tr}")
+        ws.cell(row=tr, column=1, value="TOTAL / AKUMULASI")
+        for i in range(1, n_kol + 1):
+            c = ws.cell(row=tr, column=i)
+            c.font = Font(name="Calibri", size=11, bold=True, color=WARNA_NAVY)
+            c.fill = fill_t
+            c.border = Border(left=_gris, right=_gris, top=Side(style="medium", color=WARNA_NAVY), bottom=_gris)
+            c.alignment = Alignment(horizontal="center", vertical="center")
+        for nm in ["Total Masuk", "Efektif Hari Kerja", "Terlambat (Menit)", "Tidak Absen Pulang",
+                   "SPPD", "Cuti", "Izin", "Sakit"]:
+            c = ws[f"{L[nm]}{tr}"]
+            c.value = f"=SUM({L[nm]}{hdr_row + 1}:{L[nm]}{akhir_data})"
+            c.number_format = "#,##0"
+        e, t = f"{L['Efektif Hari Kerja']}{tr}", f"{L['Terlambat (Menit)']}{tr}"
+        ws[f"{L['Presentase Kehadiran']}{tr}"] = f"=IF({e}=0,0,{L['Total Masuk']}{tr}/{e})"
+        ws[f"{L['Presentase Jam Kerja']}{tr}"] = f"=IF({e}=0,0,(({e}*480)-{t})/({e}*480))"
+        for nm in ("Presentase Kehadiran", "Presentase Jam Kerja"):
+            ws[f"{L[nm]}{tr}"].number_format = "0.00%"
+            ws[f"{L[nm]}{tr}"].alignment = Alignment(horizontal="right", vertical="center")
+
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr = openpyxl.worksheet.properties.PageSetupProperties(fitToPage=True)
+    ws.print_title_rows = f"{hdr_row}:{hdr_row}"
+    return hdr_row
 
 
-def format_excel_custom(df):
-    """Membuat file Excel berformat rapi dengan header kuning untuk riwayat per pegawai"""
+def format_excel_custom(df, nama_pegawai="", nip="", label_periode=""):
+    """Excel riwayat 1 pegawai lintas bulan (lengkap SPPD/Cuti/Izin/Sakit per bulan + total)."""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Rekap Absen"
+    info = " | ".join(x for x in [
+        f"{nama_pegawai} ({nip})" if nama_pegawai else "",
+        f"Periode: {label_periode}" if label_periode else "",
+    ] if x)
+    _tulis_sheet_rekap(ws, df, "REKAP ABSENSI PEGAWAI", info, dengan_bulan=True, dengan_total=True)
+    output = io.BytesIO()
+    wb.save(output)
+    output.seek(0)
+    return output
 
-    font_title = Font(name="Calibri", size=14, bold=True, underline="single")
-    font_header = Font(name="Calibri", size=11, bold=True)
-    font_body = Font(name="Calibri", size=11)
-    fill_header = PatternFill(start_color="FFFF00", end_color="FFFF00", fill_type="solid")
 
-    thin_border = Border(
-        left=Side(style="thin", color="000000"),
-        right=Side(style="thin", color="000000"),
-        top=Side(style="thin", color="000000"),
-        bottom=Side(style="thin", color="000000"),
-    )
+def export_rekap_bulanan(daftar_periode):
+    """
+    Excel rekap SELURUH pegawai untuk beberapa bulan: sheet 'Ringkasan' + 1 sheet per bulan.
+    daftar_periode: list dict {'label', 'df'} (df berkolom KOLOM_DB).
+    """
+    wb = openpyxl.Workbook()
+    ws0 = wb.active
+    ws0.title = "Ringkasan"
 
-    align_center = Alignment(horizontal="center", vertical="center")
-    align_left = Alignment(horizontal="left", vertical="center")
-    align_right = Alignment(horizontal="right", vertical="center")
+    ringkasan = []
+    for p in daftar_periode:
+        d = tambah_kolom_persen(p["df"])
+        ringkasan.append([
+            p["label"], len(d),
+            d["Presentase Kehadiran"].mean() if len(d) else 0.0,
+            d["Presentase Jam Kerja"].mean() if len(d) else 0.0,
+            int(d["Terlambat (Menit)"].sum()), int(d["Total Tidak Absen Pulang"].sum()),
+            int(d["SPPD"].sum()), int(d["Cuti"].sum()), int(d["Izin"].sum()), int(d["Sakit"].sum()),
+        ])
 
-    ws.merge_cells("C2:J2")
-    ws["C2"] = "REKAP ABSENSI PEGAWAI"
-    ws["C2"].font = font_title
-    ws["C2"].alignment = align_center
+    hdrs = ["Periode", "Jumlah Pegawai", "Rata-rata Kehadiran", "Rata-rata Jam Kerja",
+            "Total Terlambat (Menit)", "Total Tidak Absen Pulang",
+            "Total Hari SPPD", "Total Hari Cuti", "Total Hari Izin", "Total Hari Sakit"]
+    ws0.sheet_view.showGridLines = False
+    ws0.merge_cells("A1:J1")
+    ws0["A1"] = "RINGKASAN REKAP ABSENSI PEGAWAI"
+    ws0["A1"].font = Font(name="Calibri", size=16, bold=True, color=WARNA_NAVY)
+    ws0["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws0.row_dimensions[1].height = 28
+    ws0.merge_cells("A2:J2")
+    ws0["A2"] = f"{daftar_periode[0]['label']} s/d {daftar_periode[-1]['label']}" if daftar_periode else ""
+    ws0["A2"].font = Font(name="Calibri", size=11, italic=True, color="595959")
+    ws0["A2"].alignment = Alignment(horizontal="center")
+    fill_hdr = PatternFill(start_color=WARNA_NAVY, end_color=WARNA_NAVY, fill_type="solid")
+    fill_band = PatternFill(start_color=WARNA_BAND, end_color=WARNA_BAND, fill_type="solid")
+    for i, h in enumerate(hdrs, 1):
+        c = ws0.cell(row=4, column=i, value=h)
+        c.font = Font(name="Calibri", bold=True, color="FFFFFF")
+        c.fill = fill_hdr
+        c.border = BORDER_TIPIS
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        ws0.column_dimensions[get_column_letter(i)].width = 20 if i == 1 else 16
+    ws0.row_dimensions[4].height = 34
+    for r_i, row in enumerate(ringkasan):
+        for c_i, v in enumerate(row, 1):
+            c = ws0.cell(row=5 + r_i, column=c_i, value=v)
+            c.font = Font(name="Calibri", size=11)
+            c.border = BORDER_TIPIS
+            c.alignment = Alignment(horizontal="left" if c_i == 1 else "center", vertical="center")
+            if c_i in (3, 4):
+                c.number_format = "0.00%"
+            elif c_i > 1:
+                c.number_format = "#,##0"
+            if r_i % 2 == 1:
+                c.fill = fill_band
+    ws0.freeze_panes = "B5"
+    ws0.page_setup.orientation = "landscape"
+    ws0.page_setup.fitToWidth = 1
+    ws0.page_setup.fitToHeight = 0
+    ws0.sheet_properties.pageSetUpPr = openpyxl.worksheet.properties.PageSetupProperties(fitToPage=True)
 
-    headers = [
-        "NO", "NIP", "Nama", "Bulan", "Total Masuk", "Efektif Hari Kerja",
-        "Terlambat (Menit)", "Total Tidak Absen Pulang",
-        "Presentase Kehadiran", "Presentase Jam Kerja"
-    ]
-    start_row = 5
-
-    for col_num, header_title in enumerate(headers, 1):
-        cell = ws.cell(row=start_row, column=col_num, value=header_title)
-        cell.font = font_header
-        cell.fill = fill_header
-        cell.border = thin_border
-        cell.alignment = align_center
-
-    for row_idx, row_data in df.reset_index(drop=True).iterrows():
-        current_row = start_row + 1 + row_idx
-        no_val = row_idx + 1
-        nip_val = str(row_data["NIP"])
-        nama_val = str(row_data["Nama"])
-        bulan_val = str(row_data["Bulan"])
-
-        hadir_val = float(row_data.get("Total Masuk", row_data.get("Hadir", 0)))
-        total_val = float(row_data.get("Efektif Hari Kerja", row_data.get("Total Hari", 0)))
-        telat_val = float(row_data.get("Terlambat (Menit)", 0))
-        tdk_pulang_val = float(row_data.get("Total Tidak Absen Pulang", 0))
-
-        # Kolom E = Total Masuk, Kolom F = Efektif Hari Kerja, Kolom G = Terlambat (Menit)
-        formula_hadir = f"=E{current_row}/F{current_row}"
-        formula_jam = f"=((F{current_row}*480)-G{current_row})/(F{current_row}*480)"
-
-        row_values = [
-            no_val, nip_val, nama_val, bulan_val, hadir_val,
-            total_val, telat_val, tdk_pulang_val, formula_hadir, formula_jam
-        ]
-        for col_idx, val in enumerate(row_values, 1):
-            cell = ws.cell(row=current_row, column=col_idx, value=val)
-            cell.font = font_body
-            cell.border = thin_border
-            if col_idx in [1, 4]:
-                cell.alignment = align_center
-            elif col_idx in [2, 3]:
-                cell.alignment = align_left if col_idx == 3 else align_center
-            elif col_idx in [5, 6, 7, 8]:
-                cell.alignment = align_center
-                cell.number_format = "#,##0"
-            elif col_idx in [9, 10]:
-                cell.alignment = align_right
-                cell.number_format = "0.00%"
-
-    for col in ws.columns:
-        max_len = 0
-        col_letter = openpyxl.utils.get_column_letter(col[0].column)
-        for cell in col:
-            if cell.row >= start_row and cell.value:
-                max_len = max(max_len, len(str(cell.value)))
-        ws.column_dimensions[col_letter].width = max(max_len + 4, 14)
+    for p in daftar_periode:
+        d = tambah_kolom_persen(p["df"])
+        ws = wb.create_sheet(title=re.sub(r"[\\/*?:\[\]]", "-", p["label"])[:31])
+        _tulis_sheet_rekap(ws, d, f"REKAP ABSENSI PEGAWAI - {p['label'].upper()}",
+                           f"Jumlah pegawai: {len(d)}", dengan_bulan=False, dengan_total=False)
 
     output = io.BytesIO()
     wb.save(output)
@@ -428,6 +656,8 @@ with st.sidebar:
         placeholder="https://docs.google.com/spreadsheets/d/xxxx/edit",
         help="Satu file Google Sheets ini akan menyimpan seluruh rekap bulanan (tiap bulan = 1 tab)."
     )
+    if st.button("🔄 Muat Ulang Data Database", use_container_width=True):
+        st.cache_data.clear()
     if "gcp_service_account" in st.secrets:
         st.success("✅ Streamlit Secrets Aktif")
     elif os.path.exists(CREDENTIALS_FILE):
@@ -449,6 +679,12 @@ tab1, tab2 = st.tabs([
 with tab1:
     st.subheader("Olah & Gabung Data Mentah Mesin Absen (.xls / .xlsx)")
     st.caption("Mendukung penggabungan otomatis dari beberapa file sekaligus maupun beberapa tab (seperti tab Organik & PKWT).")
+    st.info(
+        "ℹ️ **Aturan hitung:** Total Masuk dibatasi maksimal sama dengan Hari Efektif Kerja (maks 100%) — "
+        "kelebihan akibat SPPD di Sabtu/Minggu/tanggal merah tidak dihitung. "
+        "Cuti, Izin & Sakit **tidak ditambahkan** ke Total Masuk (sudah tercatat otomatis dari web absen), "
+        "hanya dihitung jumlah harinya sebagai keterangan."
+    )
 
     col_up, col_hk = st.columns([3, 1])
     with col_up:
@@ -557,9 +793,17 @@ with tab1:
                     f"Berhasil menggabungkan **{len(pilihan_user)} tab** ({len(df_gabungan):,} baris log) "
                     f"menjadi **{len(df_tampil)} pegawai** untuk periode **{nama_tab_tujuan}**."
                 )
+                n_dipangkas = int((df_tampil["Kelebihan Dipangkas"] > 0).sum())
+                if n_dipangkas:
+                    st.warning(
+                        f"⚠️ **{n_dipangkas} pegawai** total masuknya melebihi {int(efektif_kerja)} hari efektif "
+                        f"(umumnya SPPD di akhir pekan/tanggal merah) dan sudah dibatasi ke 100%. "
+                        f"Lihat kolom 'Kelebihan Dipangkas'."
+                    )
 
                 # Tampilkan preview di layar
-                df_preview = df_tampil.copy()
+                df_preview = df_tampil.drop(columns=["Efeketif Kerja"]).copy()
+                df_preview.insert(4, "Efeketif Kerja", df_tampil["Efeketif Kerja"])
                 df_preview["Presentase Kehadiran"] = (df_preview["Presentase Kehadiran"] * 100).round(2).astype(str) + "%"
                 df_preview["Presentase Jam Kerja"] = (df_preview["Presentase Jam Kerja"] * 100).round(2).astype(str) + "%"
                 st.dataframe(df_preview, use_container_width=True, hide_index=True)
@@ -594,6 +838,44 @@ with tab1:
             except Exception as e:
                 st.error(f"Terjadi kesalahan saat mengolah data: {e}")
 
+    # --------------------------------------------------------------------------
+    # UNDUH REKAP DARI DATABASE (PILIH TAHUN & BULAN)
+    # --------------------------------------------------------------------------
+    st.divider()
+    st.subheader("📥 Unduh Rekap Seluruh Pegawai dari Database")
+    st.caption("Pilih tahun dan bulan yang sudah tersimpan di Google Sheets. Hasil: 1 file Excel berisi sheet Ringkasan + 1 sheet per bulan.")
+
+    if not gsheet_url.strip():
+        st.info("Isi Link Google Sheets Master di panel kiri untuk menggunakan fitur ini.")
+    else:
+        try:
+            db_semua = [p for p in muat_database(gsheet_url.strip()) if p["tahun"] > 0 and p["bulan"] > 0]
+            if not db_semua:
+                st.info("Belum ada tab periode (mis. 'November 2026') di database.")
+            else:
+                tahun_tersedia = sorted({p["tahun"] for p in db_semua})
+                c1, c2 = st.columns([1, 3])
+                with c1:
+                    tahun_dl = st.multiselect("Tahun", tahun_tersedia, default=[tahun_tersedia[-1]], key="tahun_dl_tab1")
+                opsi_bulan = [p["label"] for p in db_semua if p["tahun"] in tahun_dl]
+                with c2:
+                    bulan_dl = st.multiselect("Bulan yang diunduh", opsi_bulan, default=opsi_bulan, key="bulan_dl_tab1")
+                terpilih = [p for p in db_semua if p["tahun"] in tahun_dl and p["label"] in bulan_dl and not p["df"].empty]
+                if terpilih:
+                    file_db = export_rekap_bulanan(terpilih)
+                    nama_file = (f"Rekap_Absensi_{terpilih[0]['label'].replace(' ', '_')}.xlsx" if len(terpilih) == 1
+                                 else f"Rekap_Absensi_{terpilih[0]['label'].replace(' ', '_')}_sd_{terpilih[-1]['label'].replace(' ', '_')}.xlsx")
+                    st.download_button(
+                        f"📥 Unduh Rekap Database ({len(terpilih)} bulan)",
+                        data=file_db, file_name=nama_file,
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        type="primary", key="dl_db_tab1",
+                    )
+                else:
+                    st.info("Pilih minimal satu bulan.")
+        except Exception as e:
+            st.error(f"Gagal membaca database Google Sheets: {e}")
+
 # ------------------------------------------------------------------------------
 # TAB 2: PENCARIAN PER NIP / NAMA DARI SELURUH TAB DI GOOGLE SHEETS MASTER
 # ------------------------------------------------------------------------------
@@ -607,104 +889,109 @@ with tab2:
     )
 
     if st.button("🔍 Cari Data di Google Sheets", type="primary"):
+        st.session_state.pop("hasil_cari", None)
         if not gsheet_url.strip():
             st.warning("Tempelkan Link Google Sheets Master di panel sebelah kiri terlebih dahulu.")
         elif not keyword_online.strip():
             st.warning("Masukkan NIP atau Nama pegawai yang ingin dicari.")
         else:
             try:
-                gc = get_gsheet_client()
-                sh = gc.open_by_url(gsheet_url.strip())
-                semua_tab = sh.worksheets()
-
-                hasil_pencarian = []
                 keyword_clean = keyword_online.strip().upper()
-
-                def _bersih_angka_int(val):
-                    s = str(val).strip()
-                    if not s or s == "-":
-                        return 0
-                    if "%" in s:
-                        return int(round(float(s.replace("%", "").strip()) / 100.0))
-                    return int(round(float(s)))
-
-                with st.spinner(f"Memindai {len(semua_tab)} tab bulan di '{sh.title}'..."):
-                    for ws in semua_tab:
-                        records = ws.get_all_values()
-                        if len(records) < 2:
+                with st.spinner("Memindai seluruh tab bulan di database..."):
+                    db = muat_database(gsheet_url.strip())
+                    baris = []
+                    for p in db:
+                        d = p["df"]
+                        if d.empty:
                             continue
-                        hdr_lower = [str(h).strip().lower() for h in records[0]]
-                        has_tdk_pulang_col = any("tidak absen pulang" in h for h in hdr_lower)
-
-                        for row in records[1:]:
-                            if len(row) < 5:
-                                continue
-                            col0 = str(row[0]).strip()
-                            col1 = str(row[1]).strip()
-                            col2 = str(row[2]).strip() if len(row) > 2 else ""
-
-                            # Deteksi struktur kolom berdasarkan header Google Sheets agar tab lama (8 kolom) tidak geser
-                            if col0.isdigit() and has_tdk_pulang_col and len(row) >= 9:
-                                nip_val, nama_val = col1, col2
-                                hadir_raw, total_raw = row[3], row[4]
-                                telat_raw, tdk_pulang_raw = row[5], row[6]
-                            elif col0.isdigit() and len(row) >= 8:
-                                nip_val, nama_val = col1, col2
-                                hadir_raw, total_raw = row[3], row[4]
-                                telat_raw, tdk_pulang_raw = row[5], "0"
-                            elif col0.isdigit() and len(row) >= 6:
-                                nip_val, nama_val = col1, col2
-                                hadir_raw, total_raw = row[3], row[4]
-                                telat_raw, tdk_pulang_raw = "0", "0"
-                            else:
-                                nip_val, nama_val = col0, col1
-                                hadir_raw, total_raw = row[2], row[3]
-                                telat_raw, tdk_pulang_raw = "0", "0"
-
-                            if keyword_clean in nip_val.upper() or keyword_clean in nama_val.upper():
-                                hadir_int = _bersih_angka_int(hadir_raw)
-                                total_int = _bersih_angka_int(total_raw)
-                                telat_int = _bersih_angka_int(telat_raw)
-                                tdk_pulang_int = _bersih_angka_int(tdk_pulang_raw)
-
-                                pct_hadir = (hadir_int / total_int * 100.0) if total_int > 0 else 0.0
-                                total_menit = total_int * 480.0
-                                pct_jam = max(0.0, ((total_menit - telat_int) / total_menit * 100.0)) if total_menit > 0 else 0.0
-
-                                tampilan_b, thn_val, bln_val = ekstrak_periode_sort(ws.title)
-                                hasil_pencarian.append({
-                                    "NIP": nip_val,
-                                    "Nama": nama_val,
-                                    "Bulan": tampilan_b,
-                                    "Total Masuk": hadir_int,
-                                    "Efektif Hari Kerja": total_int,
-                                    "Terlambat (Menit)": telat_int,
-                                    "Total Tidak Absen Pulang": tdk_pulang_int,
-                                    "Presentase Kehadiran": f"{pct_hadir:.2f}%",
-                                    "Presentase Jam Kerja": f"{pct_jam:.2f}%",
-                                    "_sort_tahun": thn_val,
-                                    "_sort_bulan": bln_val,
-                                })
-                                break
-
-                if hasil_pencarian:
-                    df_hasil = pd.DataFrame(hasil_pencarian).sort_values(
-                        by=["_sort_tahun", "_sort_bulan"], ascending=[True, True]
-                    )
-                    df_display = df_hasil.drop(columns=["_sort_tahun", "_sort_bulan"])
-
-                    st.success(f"Ditemukan **{len(df_display)} bulan** riwayat presensi!")
-                    st.dataframe(df_display, use_container_width=True, hide_index=True)
-
-                    excel_data = format_excel_custom(df_display)
-                    output_name = f"Rekap_Absensi_{keyword_online.strip().replace(' ', '_')}.xlsx"
-                    st.download_button(
-                        label="📥 Unduh Hasil Format Excel (.xlsx)",
-                        data=excel_data,
-                        file_name=output_name,
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    )
+                        cocok = d[d["NIP"].str.upper().str.contains(keyword_clean, regex=False)
+                                  | d["Nama"].str.upper().str.contains(keyword_clean, regex=False)].copy()
+                        if cocok.empty:
+                            continue
+                        cocok["Bulan"] = p["label"]
+                        cocok["_tahun"] = p["tahun"]
+                        cocok["_bulan"] = p["bulan"]
+                        baris.append(cocok)
+                if baris:
+                    st.session_state["hasil_cari"] = {
+                        "kw": keyword_online.strip(),
+                        "df": pd.concat(baris, ignore_index=True),
+                    }
                 else:
                     st.warning(f"Data '{keyword_online}' tidak ditemukan di tab mana pun pada Google Sheets.")
             except Exception as e:
                 st.error(f"Gagal mengakses Google Sheets: {e}")
+
+    hasil = st.session_state.get("hasil_cari")
+    if hasil is not None:
+        df_all = hasil["df"]
+
+        # Jika kata kunci cocok dengan >1 pegawai, pilih salah satu
+        pegawai = df_all[["NIP", "Nama"]].drop_duplicates()
+        if len(pegawai) > 1:
+            opsi_peg = [f"{r.NIP} — {r.Nama}" for r in pegawai.itertuples()]
+            pilih_peg = st.selectbox(f"Ditemukan {len(pegawai)} pegawai, pilih salah satu:", opsi_peg)
+            nip_pilih = pilih_peg.split(" — ")[0]
+            df_p = df_all[df_all["NIP"] == nip_pilih]
+        else:
+            df_p = df_all
+        nip_aktif, nama_aktif = df_p["NIP"].iloc[0], df_p["Nama"].iloc[0]
+
+        # --- Slicer Tahun ---
+        tahun_opsi = sorted(df_p["_tahun"].unique())
+        col_th, col_rg = st.columns([1, 3])
+        with col_th:
+            tahun_pilih = st.multiselect(
+                "Slicer Tahun", tahun_opsi, default=tahun_opsi,
+                format_func=lambda t: str(t) if t else "Lainnya", key="slicer_tahun_tab2"
+            )
+        df_t = df_p[df_p["_tahun"].isin(tahun_pilih)].sort_values(["_tahun", "_bulan"]).drop_duplicates(["Bulan"])
+
+        # --- Rentang periode untuk tampilan & unduhan ---
+        periode_list = df_t["Bulan"].tolist()
+        with col_rg:
+            if len(periode_list) >= 2:
+                awal, akhir = st.select_slider(
+                    "Rentang Periode (tampilan & unduhan)", options=periode_list,
+                    value=(periode_list[0], periode_list[-1]), key="rentang_tab2"
+                )
+                i0, i1 = periode_list.index(awal), periode_list.index(akhir)
+                periode_aktif = periode_list[i0:i1 + 1]
+            else:
+                periode_aktif = periode_list
+        df_f = df_t[df_t["Bulan"].isin(periode_aktif)].copy()
+
+        if df_f.empty:
+            st.info("Tidak ada data pada tahun/periode yang dipilih.")
+        else:
+            df_f = tambah_kolom_persen(df_f)
+            st.success(f"**{nama_aktif}** ({nip_aktif}) — **{len(df_f)} bulan** riwayat presensi.")
+
+            tot_masuk, tot_efektif = int(df_f["Total Masuk"].sum()), int(df_f["Efektif Hari Kerja"].sum())
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("Total Masuk", f"{tot_masuk} / {tot_efektif} hari")
+            m2.metric("Kehadiran", f"{(tot_masuk / tot_efektif * 100 if tot_efektif else 0):.2f}%")
+            m3.metric("Total SPPD", f"{int(df_f['SPPD'].sum())} hari")
+            m4.metric("Total Cuti", f"{int(df_f['Cuti'].sum())} hari")
+            m5.metric("Izin / Sakit", f"{int(df_f['Izin'].sum())} / {int(df_f['Sakit'].sum())} hari")
+
+            df_display = df_f[[
+                "NIP", "Nama", "Bulan", "Total Masuk", "Efektif Hari Kerja", "Terlambat (Menit)",
+                "Total Tidak Absen Pulang", "SPPD", "Cuti", "Izin", "Sakit",
+                "Presentase Kehadiran", "Presentase Jam Kerja",
+            ]].copy()
+            df_tampil2 = df_display.copy()
+            df_tampil2["Presentase Kehadiran"] = (df_tampil2["Presentase Kehadiran"] * 100).map("{:.2f}%".format)
+            df_tampil2["Presentase Jam Kerja"] = (df_tampil2["Presentase Jam Kerja"] * 100).map("{:.2f}%".format)
+            st.dataframe(df_tampil2, use_container_width=True, hide_index=True)
+
+            label_periode = periode_aktif[0] if len(periode_aktif) == 1 else f"{periode_aktif[0]} - {periode_aktif[-1]}"
+            excel_data = format_excel_custom(df_display, nama_pegawai=nama_aktif, nip=nip_aktif, label_periode=label_periode)
+            output_name = f"Rekap_Absensi_{str(nama_aktif).strip().replace(' ', '_')}_{label_periode.replace(' - ', '_sd_').replace(' ', '_')}.xlsx"
+            st.download_button(
+                label=f"📥 Unduh Excel ({label_periode})",
+                data=excel_data,
+                file_name=output_name,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+            )

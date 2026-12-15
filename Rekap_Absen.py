@@ -31,14 +31,14 @@ BULAN_MAP_STR = {
 }
 
 # Header kolom Google Sheets (A..M). Kolom H & I tetap di posisi lama agar tab lama tetap kompatibel;
-# kolom keterangan (SPPD, Cuti, Izin, Sakit) ditambahkan di J..M.
+# kolom keterangan (SPPD, Cuti, Izin) ditambahkan di J..L.
 HEADER_GSHEET = [
     "No", "NIP", "Nama", "Total Masuk", "Efeketif Kerja",
     "Terlambat (Menit)", "Total Tidak Absen Pulang",
     "Presentase Kehadiran", "Presentase Jam Kerja",
-    "SPPD", "Cuti", "Izin", "Sakit",
+    "SPPD", "Cuti", "Izin",
 ]
-KOLOM_KET = ["SPPD", "Cuti", "Izin", "Sakit"]
+KOLOM_KET = ["SPPD", "Cuti", "Izin"]
 MENIT_PER_HARI = 480.0
 
 
@@ -127,7 +127,7 @@ def ekstrak_periode_sort(nama_tab):
 
 KOLOM_DB = [
     "NIP", "Nama", "Total Masuk", "Efektif Hari Kerja", "Terlambat (Menit)",
-    "Total Tidak Absen Pulang", "SPPD", "Cuti", "Izin", "Sakit",
+    "Total Tidak Absen Pulang", "SPPD", "Cuti", "Izin",
 ]
 
 
@@ -159,7 +159,6 @@ def tab_ke_df(values):
         "SPPD": cari(lambda h: h == "sppd"),
         "Cuti": cari(lambda h: h == "cuti"),
         "Izin": cari(lambda h: h in ("izin", "ijin")),
-        "Sakit": cari(lambda h: h == "sakit"),
     }
     by_name = all(idx[k] is not None for k in ("NIP", "Nama", "Total Masuk", "Efektif Hari Kerja"))
 
@@ -220,12 +219,12 @@ def tambah_kolom_persen(df):
     return df
 
 
-MODE_LENGKAPI = "Lengkapi Keterangan Saja (SPPD/Cuti/Izin/Sakit)"
+MODE_LENGKAPI = "Lengkapi Keterangan Saja (SPPD/Cuti/Izin)"
 
 
 def lengkapi_keterangan_gsheet(gsheet_url, nama_tab, df_rekap):
     """
-    Hanya mengisi kolom SPPD, Cuti, Izin, Sakit pada tab yang SUDAH ada, untuk NIP yang cocok.
+    Hanya mengisi kolom SPPD, Cuti, Izin pada tab yang SUDAH ada, untuk NIP yang cocok.
     Semua data lain (nama manual, total masuk, dll) dan baris pegawai yang tidak ada di file upload TIDAK diubah.
     Return: (jumlah_terisi, daftar NIP di upload yang tidak ada di tab)
     """
@@ -245,7 +244,7 @@ def lengkapi_keterangan_gsheet(gsheet_url, nama_tab, df_rekap):
     except StopIteration:
         raise ValueError("Kolom 'NIP' tidak ditemukan pada header tab ini.")
 
-    # cari/siapkan kolom SPPD, Cuti, Izin, Sakit (ditambah di sebelah kanan jika belum ada)
+    # cari/siapkan kolom SPPD, Cuti, Izin (ditambah di sebelah kanan jika belum ada)
     kolom_idx = {}
     n_kol = len(hdr)
     for nm in KOLOM_KET:
@@ -324,7 +323,7 @@ def simpan_ke_gsheet(gsheet_url, nama_tab, df_rekap, mode_simpan="Timpa Semua (G
             int(idx + 1), str(r["NIP"]).strip(), str(r["Nama"]).strip(),
             masuk, efektif, telat, int(r["Total Tidak Absen Pulang"]),
             round(pct_hadir, 6), round(pct_jam, 6),
-            int(r["SPPD"]), int(r["Cuti"]), int(r["Izin"]), int(r["Sakit"]),
+            int(r["SPPD"]), int(r["Cuti"]), int(r["Izin"]),
         ])
 
     if ws.row_count < len(rows_to_write) + 5 or ws.col_count < len(HEADER_GSHEET):
@@ -335,8 +334,8 @@ def simpan_ke_gsheet(gsheet_url, nama_tab, df_rekap, mode_simpan="Timpa Semua (G
     akhir = len(rows_to_write)
     ws.format(f"D2:G{akhir}", {"numberFormat": {"type": "NUMBER", "pattern": "0"}})
     ws.format(f"H2:I{akhir}", {"numberFormat": {"type": "PERCENT", "pattern": "0.00%"}})
-    ws.format(f"J2:M{akhir}", {"numberFormat": {"type": "NUMBER", "pattern": "0"}})
-    ws.format("A1:M1", {"textFormat": {"bold": True}, "horizontalAlignment": "CENTER"})
+    ws.format(f"J2:L{akhir}", {"numberFormat": {"type": "NUMBER", "pattern": "0"}})
+    ws.format("A1:L1", {"textFormat": {"bold": True}, "horizontalAlignment": "CENTER"})
     return sh.title, len(rows_to_write) - 1
 
 
@@ -358,7 +357,7 @@ def proses_data_mentah(df_raw, efektif_kerja=22, filter_periode=None):
     Mengolah gabungan log mentah absensi menjadi rekap per NIP:
     - Total Masuk dihitung per tanggal unik (SPPD di Sabtu/Minggu/tanggal merah ikut terhitung),
       TETAPI dibatasi maksimal = Hari Efektif Kerja (maks 100%).
-    - Cuti / Izin / Sakit TIDAK ditambahkan ke Total Masuk (sudah tercatat otomatis di mesin/web absen).
+    - Cuti / Izin TIDAK ditambahkan ke Total Masuk (sudah tercatat otomatis di mesin/web absen).
       Ketiganya (beserta SPPD) hanya dihitung jumlah harinya sebagai keterangan.
     - Presentase Jam Kerja: ((HK*480) - Telat) / (HK*480).
     """
@@ -443,9 +442,8 @@ def proses_data_mentah(df_raw, efektif_kerja=22, filter_periode=None):
     flags = {
         "SPPD": ket.str.contains("sppd", na=False),
         "Cuti": ket.str.contains("cuti", na=False),
-        "Sakit": ket.str.contains("sakit", na=False),
         # Izin = izin tidak masuk/izin lainnya; izin datang telat & pulang cepat bukan hari absen
-        "Izin": ket.str.contains("izin|ijin", na=False) & ~ket.str.contains("sakit|telat|pulang cepat", na=False),
+        "Izin": ket.str.contains("izin|ijin", na=False) & ~ket.str.contains("telat|pulang cepat", na=False),
     }
 
     rekap = (
@@ -515,7 +513,7 @@ def export_format_sheet1(df_rekap):
             int(row["Terlambat (Menit)"]), int(row["Total Tidak Absen Pulang"]),
             f"=D{er}/E{er}",
             f"=((E{er}*480)-F{er})/(E{er}*480)",
-            int(row["SPPD"]), int(row["Cuti"]), int(row["Izin"]), int(row["Sakit"]),
+            int(row["SPPD"]), int(row["Cuti"]), int(row["Izin"]),
         ]
         for c_idx, val in enumerate(vals, 1):
             cell = ws.cell(row=er, column=c_idx, value=val)
@@ -548,7 +546,6 @@ def _tulis_sheet_rekap(ws, df, judul, subjudul, dengan_bulan, dengan_total):
         ("SPPD", 9, "SPPD"),
         ("Cuti", 9, "Cuti"),
         ("Izin", 9, "Izin"),
-        ("Sakit", 9, "Sakit"),
         ("Presentase Kehadiran", 15, None),
         ("Presentase Jam Kerja", 15, None),
     ]
@@ -629,7 +626,7 @@ def _tulis_sheet_rekap(ws, df, judul, subjudul, dengan_bulan, dengan_total):
             c.border = Border(left=_gris, right=_gris, top=Side(style="medium", color=WARNA_NAVY), bottom=_gris)
             c.alignment = Alignment(horizontal="center", vertical="center")
         for nm in ["Total Masuk", "Efektif Hari Kerja", "Terlambat (Menit)", "Tidak Absen Pulang",
-                   "SPPD", "Cuti", "Izin", "Sakit"]:
+                   "SPPD", "Cuti", "Izin"]:
             c = ws[f"{L[nm]}{tr}"]
             c.value = f"=SUM({L[nm]}{hdr_row + 1}:{L[nm]}{akhir_data})"
             c.number_format = "#,##0"
@@ -649,7 +646,7 @@ def _tulis_sheet_rekap(ws, df, judul, subjudul, dengan_bulan, dengan_total):
 
 
 def format_excel_custom(df, nama_pegawai="", nip="", label_periode=""):
-    """Excel riwayat 1 pegawai lintas bulan (lengkap SPPD/Cuti/Izin/Sakit per bulan + total)."""
+    """Excel riwayat 1 pegawai lintas bulan (lengkap SPPD/Cuti/Izin per bulan + total)."""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Rekap Absen"
@@ -681,19 +678,19 @@ def export_rekap_bulanan(daftar_periode):
             d["Presentase Kehadiran"].mean() if len(d) else 0.0,
             d["Presentase Jam Kerja"].mean() if len(d) else 0.0,
             int(d["Terlambat (Menit)"].sum()), int(d["Total Tidak Absen Pulang"].sum()),
-            int(d["SPPD"].sum()), int(d["Cuti"].sum()), int(d["Izin"].sum()), int(d["Sakit"].sum()),
+            int(d["SPPD"].sum()), int(d["Cuti"].sum()), int(d["Izin"].sum()),
         ])
 
     hdrs = ["Periode", "Jumlah Pegawai", "Rata-rata Kehadiran", "Rata-rata Jam Kerja",
             "Total Terlambat (Menit)", "Total Tidak Absen Pulang",
-            "Total Hari SPPD", "Total Hari Cuti", "Total Hari Izin", "Total Hari Sakit"]
+            "Total Hari SPPD", "Total Hari Cuti", "Total Hari Izin"]
     ws0.sheet_view.showGridLines = False
-    ws0.merge_cells("A1:J1")
+    ws0.merge_cells("A1:I1")
     ws0["A1"] = "RINGKASAN REKAP ABSENSI PEGAWAI"
     ws0["A1"].font = Font(name="Calibri", size=16, bold=True, color=WARNA_NAVY)
     ws0["A1"].alignment = Alignment(horizontal="center", vertical="center")
     ws0.row_dimensions[1].height = 28
-    ws0.merge_cells("A2:J2")
+    ws0.merge_cells("A2:I2")
     ws0["A2"] = f"{daftar_periode[0]['label']} s/d {daftar_periode[-1]['label']}" if daftar_periode else ""
     ws0["A2"].font = Font(name="Calibri", size=11, italic=True, color="595959")
     ws0["A2"].alignment = Alignment(horizontal="center")
@@ -823,7 +820,7 @@ with tab1:
                     ["Timpa Semua (Gelondongan)", "Tambah / Update Per Nama (Sisipan)", MODE_LENGKAPI],
                     index=0,
                     horizontal=True,
-                    help="Sisipan: tambah/update pegawai di tab yang ada. Lengkapi Keterangan: hanya isi kolom SPPD/Cuti/Izin/Sakit pada tab lama; data lain & nama yang ditambah manual tidak disentuh."
+                    help="Sisipan: tambah/update pegawai di tab yang ada. Lengkapi Keterangan: hanya isi kolom SPPD/Cuti/Izin pada tab lama; data lain & nama yang ditambah manual tidak disentuh."
                 )
 
                 col_per, col_fil = st.columns([1, 2])
@@ -906,7 +903,7 @@ with tab1:
                                         gsheet_url.strip(), nama_tab_tujuan.strip(), df_tampil
                                     )
                                     st.cache_data.clear()
-                                    st.success(f"SPPD/Cuti/Izin/Sakit terisi untuk **{terisi} pegawai** di tab **{nama_tab_tujuan}**. Data lain tidak diubah.")
+                                    st.success(f"SPPD/Cuti/Izin terisi untuk **{terisi} pegawai** di tab **{nama_tab_tujuan}**. Data lain tidak diubah.")
                                     if tdk_ada:
                                         st.info(f"{len(tdk_ada)} NIP di file upload tidak ada di tab ini dan dilewati: {', '.join(tdk_ada[:15])}{' ...' if len(tdk_ada) > 15 else ''}")
                             else:
@@ -1069,11 +1066,11 @@ with tab2:
             m2.metric("Kehadiran", f"{(tot_masuk / tot_efektif * 100 if tot_efektif else 0):.2f}%")
             m3.metric("Total SPPD", f"{int(df_f['SPPD'].sum())} hari")
             m4.metric("Total Cuti", f"{int(df_f['Cuti'].sum())} hari")
-            m5.metric("Izin / Sakit", f"{int(df_f['Izin'].sum())} / {int(df_f['Sakit'].sum())} hari")
+            m5.metric("Total Izin", f"{int(df_f['Izin'].sum())} hari")
 
             df_display = df_f[[
                 "NIP", "Nama", "Bulan", "Total Masuk", "Efektif Hari Kerja", "Terlambat (Menit)",
-                "Total Tidak Absen Pulang", "SPPD", "Cuti", "Izin", "Sakit",
+                "Total Tidak Absen Pulang", "SPPD", "Cuti", "Izin",
                 "Presentase Kehadiran", "Presentase Jam Kerja",
             ]].copy()
             df_tampil2 = df_display.copy()

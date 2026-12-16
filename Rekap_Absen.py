@@ -196,14 +196,26 @@ def tab_ke_df(values):
     return pd.DataFrame(records, columns=KOLOM_DB)
 
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=600, show_spinner=False)
 def muat_database(gsheet_url):
-    """Membaca SELURUH tab di Google Sheets Master sekali saja (di-cache) -> daftar periode + datanya."""
+    """
+    Membaca SELURUH tab di Google Sheets Master (di-cache 10 menit).
+    Semua tab diambil dalam 1 permintaan API (batch) agar tidak kena limit 60 request/menit Google.
+    """
     gc = get_gsheet_client()
     sh = gc.open_by_url(gsheet_url.strip())
+    worksheets = sh.worksheets()
+    ranges = ["'" + ws.title.replace("'", "''") + "'" for ws in worksheets]
+    try:
+        resp = sh.values_batch_get(ranges=ranges)
+        value_ranges = resp.get("valueRanges", [])
+    except gspread.exceptions.APIError as e:
+        if "429" in str(e):
+            raise RuntimeError("Kuota baca Google Sheets sedang penuh. Tunggu ±1 menit lalu coba lagi.")
+        raise
     hasil = []
-    for ws in sh.worksheets():
-        df = tab_ke_df(ws.get_all_values())
+    for ws, vr in zip(worksheets, value_ranges):
+        df = tab_ke_df(vr.get("values", []))
         label, thn, bln = ekstrak_periode_sort(ws.title)
         hasil.append({"tab": ws.title, "label": label, "tahun": thn, "bulan": bln, "df": df})
     hasil.sort(key=lambda x: (x["tahun"], x["bulan"]))

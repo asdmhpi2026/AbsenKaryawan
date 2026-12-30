@@ -364,6 +364,67 @@ def deteksi_periode_otomatis(df_gabungan, fallback_name=""):
     return fallback_name
 
 
+def buka_excel(f):
+    """Membuka file Excel upload. Jika gaya (styles.xml) file rusak/tidak standar, otomatis diperbaiki."""
+    try:
+        return pd.ExcelFile(f)
+    except ValueError:
+        import zipfile
+        data = f.getvalue() if hasattr(f, "getvalue") else open(f, "rb").read()
+        zin = zipfile.ZipFile(io.BytesIO(data))
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zo:
+            for item in zin.infolist():
+                isi = zin.read(item.filename)
+                if item.filename == "xl/styles.xml":
+                    isi = isi.decode("utf-8", "ignore").replace('vertical="middle"', 'vertical="center"').encode("utf-8")
+                zo.writestr(item, isi)
+        out.seek(0)
+        return pd.ExcelFile(out)
+
+
+def _telat_ke_menit(v):
+    """'2 Jam 14 Menit' -> 134 ; '-' / kosong -> 0 ; angka biasa tetap."""
+    s = str(v).strip().lower()
+    if s in ("", "-", "nan", "none"):
+        return 0
+    m = re.search(r"(\d+)\s*jam", s)
+    n = re.search(r"(\d+)\s*menit", s)
+    if m or n:
+        return int(m.group(1) if m else 0) * 60 + int(n.group(1) if n else 0)
+    try:
+        return float(s.replace(",", "."))
+    except ValueError:
+        return 0
+
+
+def normalisasi_format_absen(df):
+    """
+    Mengubah format export alternatif (kolom 'Tanggal & Jam Masuk', 'Tanggal & Jam Pulang',
+    'Keterlambatan Kerja' berbentuk teks '1 Jam 5 Menit') menjadi format standar mesin absen
+    (Tanggal Masuk, Scan Masuk, Scan Keluar, Keterlambatan (Menit), Keterangan).
+    Format standar dibiarkan apa adanya.
+    """
+    df = df.copy()
+    df.columns = [str(c).strip() for c in df.columns]
+    if "Tanggal & Jam Masuk" not in df.columns or "Tanggal Masuk" in df.columns:
+        return df
+    masuk = pd.to_datetime(df["Tanggal & Jam Masuk"], errors="coerce")
+    pulang = pd.to_datetime(df.get("Tanggal & Jam Pulang"), errors="coerce") if "Tanggal & Jam Pulang" in df.columns \
+        else pd.Series(pd.NaT, index=df.index)
+    baru = pd.DataFrame(index=df.index)
+    baru["No Induk"] = df["No Induk"]
+    baru["Nama"] = df["Nama"]
+    baru["Tanggal Masuk"] = masuk.dt.normalize()
+    baru["Scan Masuk"] = masuk.dt.strftime("%H:%M:%S").where(masuk.notna(), "-")
+    baru["Tanggal Keluar"] = pulang.dt.normalize()
+    baru["Scan Keluar"] = pulang.dt.strftime("%H:%M:%S").where(pulang.notna(), "-")
+    kol_telat = "Keterlambatan Kerja" if "Keterlambatan Kerja" in df.columns else "Keterlambatan (Menit)"
+    baru["Keterlambatan (Menit)"] = df[kol_telat].map(_telat_ke_menit) if kol_telat in df.columns else 0
+    baru["Keterangan"] = df["Keterangan"] if "Keterangan" in df.columns else ""
+    return baru
+
+
 def proses_data_mentah(df_raw, efektif_kerja=22, filter_periode=None):
     """
     Mengolah gabungan log mentah absensi menjadi rekap per NIP:
@@ -796,7 +857,7 @@ with tab1:
         peta_excel = {}
 
         for f in uploaded_files:
-            xls_obj = pd.ExcelFile(f)
+            xls_obj = buka_excel(f)
             peta_excel[f.name] = xls_obj
             for s_name in xls_obj.sheet_names:
                 label_opsi = f"{f.name}  |  Tab: {s_name}"
@@ -820,11 +881,23 @@ with tab1:
                 kumpulan_df = []
                 for label_pil in pilihan_user:
                     _, nama_f, nama_s = next(x for x in semua_opsi_sheet if x[0] == label_pil)
-                    df_part = pd.read_excel(peta_excel[nama_f], sheet_name=nama_s)
+                    df_part = normalisasi_format_absen(pd.read_excel(peta_excel[nama_f], sheet_name=nama_s))
                     kumpulan_df.append(df_part)
 
                 df_gabungan = pd.concat(kumpulan_df, ignore_index=True)
                 periode_terdeteksi = deteksi_periode_otomatis(df_gabungan, fallback_name="Rekap_Baru")
+
+                # Jika file berisi lebih dari 1 bulan (mis. riwayat 1 pegawai setahun), pilih bulan yang diproses
+                _tgl = pd.to_datetime(df_gabungan["Tanggal Masuk"], errors="coerce").dropna()
+                _per = sorted(_tgl.dt.to_period("M").unique())
+                if len(_per) > 1:
+                    _opsi_per = [f"{BULAN_ID[x.month]} {x.year}" for x in _per]
+                    periode_terdeteksi = st.selectbox(
+                        f"File ini berisi {len(_per)} bulan data. Bulan yang diproses:",
+                        _opsi_per,
+                        index=_opsi_per.index(periode_terdeteksi) if periode_terdeteksi in _opsi_per else len(_opsi_per) - 1,
+                        key="pilih_periode_file",
+                    )
 
                 # 1. Pilih mode simpan terlebih dahulu (Gelondongan vs Sisipan Per-Nama)
                 mode_simpan_gsheet = st.radio(

@@ -6,6 +6,8 @@ import streamlit as st
 import openpyxl
 from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
 from openpyxl.utils import get_column_letter
+import calendar
+import datetime as dt
 import gspread
 from google.oauth2.service_account import Credentials
 
@@ -362,6 +364,25 @@ def deteksi_periode_otomatis(df_gabungan, fallback_name=""):
             mode_periode = tgl_series.dt.to_period("M").mode()[0]
             return f"{BULAN_ID[mode_periode.month]} {mode_periode.year}"
     return fallback_name
+
+
+def hitung_hari_efektif(tahun, bulan):
+    """
+    Hari efektif = jumlah hari Senin-Jumat dalam bulan tsb dikurangi libur nasional (library `holidays`).
+    Return: (jumlah_efektif, jumlah_weekday, daftar_libur[list str], libur_tersedia[bool]).
+    Cuti bersama tidak selalu ada di library, jadi angka ini tetap bisa diubah manual.
+    """
+    hari_bulan = calendar.monthrange(tahun, bulan)[1]
+    weekday = [dt.date(tahun, bulan, d) for d in range(1, hari_bulan + 1) if dt.date(tahun, bulan, d).weekday() < 5]
+    libur_map, tersedia = {}, True
+    try:
+        import holidays
+        libur_map = holidays.country_holidays("ID", years=[tahun], language="id")
+    except Exception:
+        tersedia = False
+    libur = [(d, libur_map[d]) for d in weekday if d in libur_map]
+    daftar = [f"{d.day} {BULAN_ID[bulan][:3]} ({n})" for d, n in libur]
+    return max(len(weekday) - len(libur), 1), len(weekday), daftar, tersedia
 
 
 def buka_excel(f):
@@ -842,15 +863,11 @@ with tab1:
     st.subheader("Olah & Gabung Data Mentah Mesin Absen (.xls / .xlsx)")
     st.caption("Mendukung penggabungan otomatis dari beberapa file sekaligus maupun beberapa tab (seperti tab Organik & PKWT).")
 
-    col_up, col_hk = st.columns([3, 1])
-    with col_up:
-        uploaded_files = st.file_uploader(
-            "Pilih 1 atau beberapa file mentah absensi:",
-            type=["xls", "xlsx"],
-            accept_multiple_files=True
-        )
-    with col_hk:
-        efektif_kerja = st.number_input("Hari Efektif Kerja", min_value=1, max_value=31, value=22, step=1)
+    uploaded_files = st.file_uploader(
+        "Pilih 1 atau beberapa file mentah absensi:",
+        type=["xls", "xlsx"],
+        accept_multiple_files=True
+    )
 
     if uploaded_files:
         semua_opsi_sheet = []
@@ -898,6 +915,22 @@ with tab1:
                         index=_opsi_per.index(periode_terdeteksi) if periode_terdeteksi in _opsi_per else len(_opsi_per) - 1,
                         key="pilih_periode_file",
                     )
+
+                # Hari efektif kerja otomatis (Senin-Jumat dikurangi libur nasional), tetap bisa diubah manual
+                _, _thn_p, _bln_p = ekstrak_periode_sort(periode_terdeteksi)
+                if _thn_p and _bln_p:
+                    ef_auto, n_weekday, daftar_libur, libur_ok = hitung_hari_efektif(_thn_p, _bln_p)
+                else:
+                    ef_auto, n_weekday, daftar_libur, libur_ok = 22, None, [], True
+                efektif_kerja = st.number_input(
+                    "Hari Efektif Kerja (otomatis, bisa diubah)", min_value=1, max_value=31,
+                    value=int(ef_auto), step=1, key=f"ef_{periode_terdeteksi}"
+                )
+                if n_weekday is not None:
+                    ket_libur = ("; libur nasional: " + ", ".join(daftar_libur)) if daftar_libur else "; tidak ada libur nasional di hari kerja"
+                    peringatan = "" if libur_ok else " (library libur nasional belum terpasang, libur tidak dikurangi)"
+                    st.caption(f"{n_weekday} hari Senin-Jumat{ket_libur}{peringatan}. "
+                               f"Cuti bersama tidak otomatis terhitung, sesuaikan angkanya jika ada.")
 
                 # 1. Pilih mode simpan terlebih dahulu (Gelondongan vs Sisipan Per-Nama)
                 mode_simpan_gsheet = st.radio(
